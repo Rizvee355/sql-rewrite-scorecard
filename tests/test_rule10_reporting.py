@@ -13,6 +13,8 @@ from pathlib import Path
 from schema_gate import scan_sql_text
 
 from sql_rewrite_scorecard.models import QueryFinding
+from sql_rewrite_scorecard.subquery_sites import not_null_filtered_refs
+from sql_rewrite_scorecard.tokens import tokenize_sql
 from tests._helpers import fetch_rows, load_db, multi_rule_schema_conn, run_cli
 
 JSON_KEYS = {
@@ -219,3 +221,208 @@ class Rule10ReportingTests(unittest.TestCase):
         self.assertFalse(neq_blocked[0].allowed)
         self.assertEqual(neq_blocked[0].lean_theorem, "")
         self.assertIn("instead of FALSE.", neq_blocked[0].reason)
+
+    def test_parenthesized_where_conjunctions_and_or_exclusion(self) -> None:
+        conn = load_db(["CREATE TABLE a (id INT NOT NULL, x INT, y INT NOT NULL);"])
+        self.addCleanup(conn.close)
+
+        self.assertEqual(
+            not_null_filtered_refs(tokenize_sql("SELECT id FROM a WHERE (x = x AND x IS NOT NULL)")),
+            ((None, "x"),),
+        )
+        self.assertEqual(
+            not_null_filtered_refs(tokenize_sql("SELECT id FROM a WHERE (x = x OR x IS NOT NULL)")),
+            (),
+        )
+
+        for query in (
+            "SELECT id FROM a WHERE (x = x AND x IS NOT NULL)",
+            "SELECT id FROM a WHERE ((x = x AND x IS NOT NULL))",
+            "SELECT id FROM a WHERE (x = x AND (x IS NOT NULL AND y = 1))",
+        ):
+            with self.subTest(allowed_query=query):
+                findings = scan_sql_text(conn, query, rules="rule10")
+                self.assertEqual(len(findings), 1)
+                self.assertTrue(findings[0].allowed)
+                self.assertEqual(findings[0].lean_theorem, "rule10_sound_not_null")
+
+        for query in (
+            "SELECT id FROM a WHERE (x = x OR x IS NOT NULL)",
+            "SELECT id FROM a WHERE ((x = x AND x IS NOT NULL) OR y = 1)",
+            "SELECT id FROM a WHERE (x = x AND (x IS NOT NULL OR y = 1))",
+        ):
+            with self.subTest(blocked_query=query):
+                findings = scan_sql_text(conn, query, rules="rule10")
+                self.assertEqual(len(findings), 1)
+                self.assertFalse(findings[0].allowed)
+                self.assertEqual(findings[0].lean_theorem, "rule10_unsound_nullable")
+
+    def test_multi_source_unqualified_where_filter_resolution(self) -> None:
+        conn = load_db(
+            [
+                "CREATE TABLE a (id INT NOT NULL, x INT);",
+                "CREATE TABLE b (id INT NOT NULL, y INT);",
+            ]
+        )
+        self.addCleanup(conn.close)
+
+        for query, label in (
+            ("SELECT a.id FROM a JOIN b USING (id) WHERE a.x = a.x AND x IS NOT NULL", "a.x"),
+            ("SELECT t.id FROM a AS t JOIN b ON t.id = b.id WHERE t.x = t.x AND x IS NOT NULL", "t.x"),
+        ):
+            with self.subTest(allowed_query=query):
+                findings = scan_sql_text(conn, query, rules="rule10")
+                self.assertEqual(len(findings), 1)
+                self.assertTrue(findings[0].allowed)
+                self.assertEqual(findings[0].outer_column, label)
+                self.assertEqual(findings[0].lean_theorem, "rule10_sound_not_null")
+
+        for query in (
+            "SELECT a1.id FROM a AS a1 JOIN a AS a2 ON a1.id = a2.id WHERE a1.x = a1.x AND x IS NOT NULL",
+            "SELECT a.id FROM a JOIN a AS a2 ON a.id = a2.id WHERE a.x = a.x AND x IS NOT NULL",
+            "SELECT a.id FROM a JOIN (SELECT 1 AS x) d ON 1 = 1 WHERE a.x = a.x AND x IS NOT NULL",
+        ):
+            with self.subTest(blocked_query=query):
+                findings = scan_sql_text(conn, query, rules="rule10")
+                self.assertEqual(len(findings), 1)
+                self.assertFalse(findings[0].allowed)
+                self.assertEqual(findings[0].lean_theorem, "rule10_unsound_nullable")
+
+    def test_schema_identity_blocks_cross_schema_main_temp_filter(self) -> None:
+        conn = load_db(
+            [
+                "CREATE TABLE a (x INT);",
+                "CREATE TEMP TABLE a (x INT);",
+                "INSERT INTO main.a VALUES (NULL), (2);",
+                "INSERT INTO temp.a VALUES (1);",
+            ]
+        )
+        self.addCleanup(conn.close)
+
+        counterexample = (
+            "SELECT main.a.x FROM main.a, temp.a "
+            "WHERE main.a.x = main.a.x AND temp.a.x IS NOT NULL"
+        )
+        rewritten = "SELECT main.a.x FROM main.a, temp.a WHERE temp.a.x IS NOT NULL"
+        self.assertEqual(fetch_rows(conn, counterexample), [(2,)])
+        self.assertEqual(fetch_rows(conn, rewritten), [(None,), (2,)])
+
+        for query in (
+            counterexample,
+            "SELECT main.a.x FROM main.a, temp.a WHERE main.a.x = main.a.x AND a.x IS NOT NULL",
+            "SELECT main.a.x FROM main.a, temp.a WHERE main.a.x = main.a.x AND x IS NOT NULL",
+            "SELECT a.x FROM main.a, temp.a WHERE a.x = a.x AND temp.a.x IS NOT NULL",
+            "SELECT a.x FROM main.a, temp.a WHERE a.x = a.x AND a.x IS NOT NULL",
+        ):
+            with self.subTest(blocked_query=query):
+                findings = scan_sql_text(conn, query, rules="rule10")
+                self.assertEqual(len(findings), 1)
+                self.assertFalse(findings[0].allowed)
+                self.assertEqual(findings[0].lean_theorem, "rule10_unsound_nullable")
+
+        matching_schema = (
+            "SELECT main.a.x FROM main.a, temp.a "
+            "WHERE main.a.x = main.a.x AND main.a.x IS NOT NULL"
+        )
+        self.assertEqual(
+            fetch_rows(conn, matching_schema),
+            fetch_rows(conn, "SELECT main.a.x FROM main.a, temp.a WHERE main.a.x IS NOT NULL"),
+        )
+        findings = scan_sql_text(conn, matching_schema, rules="rule10")
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(findings[0].allowed)
+        self.assertEqual(findings[0].lean_theorem, "rule10_sound_not_null")
+
+    def test_shadowed_boolean_columns_vs_boolean_literals_in_where_filter(self) -> None:
+        conn = load_db(
+            [
+                'CREATE TABLE a ("TRUE" INT, "FALSE" INT);',
+                'CREATE TABLE b ("TRUE" INT);',
+                "CREATE TABLE plain (x INT);",
+                'INSERT INTO a VALUES (1, 0), (NULL, NULL);',
+            ]
+        )
+        self.addCleanup(conn.close)
+
+        for query, rewritten in (
+            ("SELECT 1 FROM a WHERE TRUE = TRUE AND TRUE IS NOT NULL", "SELECT 1 FROM a WHERE TRUE IS NOT NULL"),
+            ("SELECT 1 FROM a WHERE FALSE = FALSE AND FALSE IS NOT NULL", "SELECT 1 FROM a WHERE FALSE IS NOT NULL"),
+        ):
+            with self.subTest(allowed_query=query):
+                self.assertEqual(fetch_rows(conn, query), fetch_rows(conn, rewritten))
+                findings = scan_sql_text(conn, query, rules="rule10")
+                self.assertEqual(len(findings), 1)
+                self.assertTrue(findings[0].allowed)
+                self.assertEqual(findings[0].lean_theorem, "rule10_sound_not_null")
+
+        for query in (
+            "SELECT 1 FROM a WHERE TRUE = TRUE",
+            "SELECT 1 FROM a WHERE TRUE = TRUE OR TRUE IS NOT NULL",
+            'SELECT 1 FROM a JOIN b ON 1 = 1 WHERE a."TRUE" = a."TRUE" AND TRUE IS NOT NULL',
+            "SELECT x FROM plain WHERE x = x AND TRUE IS NOT NULL",
+        ):
+            with self.subTest(blocked_query=query):
+                findings = scan_sql_text(conn, query, rules="rule10")
+                self.assertEqual(len(findings), 1)
+                self.assertFalse(findings[0].allowed)
+                self.assertEqual(findings[0].lean_theorem, "rule10_unsound_nullable")
+
+        # Ordinary boolean literals on tables without TRUE/FALSE columns stay literals.
+        self.assertEqual(
+            scan_sql_text(conn, "SELECT x FROM plain WHERE TRUE = TRUE AND TRUE IS NOT NULL", rules="rule10"),
+            [],
+        )
+
+    def test_derived_column_list_and_unverified_from_clauses_fail_closed(self) -> None:
+        conn = load_db(
+            [
+                "CREATE TABLE a (id INT NOT NULL, x INT);",
+                "CREATE INDEX idx_a_x ON a(x);",
+                "CREATE TEMP TABLE a (id INT NOT NULL, x INT);",
+                "CREATE TABLE b (id INT NOT NULL, y INT);",
+            ]
+        )
+        self.addCleanup(conn.close)
+
+        # Derived-table column alias list `d(c1)` must not truncate FROM parsing before `main.a` / `temp.a`.
+        for query in (
+            (
+                "SELECT a.x FROM (SELECT 1) d(c1) "
+                "JOIN main.a ON 1 = 1 JOIN temp.a ON 1 = 1 "
+                "WHERE a.x = a.x AND a.x IS NOT NULL"
+            ),
+            (
+                "SELECT main.a.x FROM (SELECT 1) d(c1) "
+                "JOIN main.a ON 1 = 1 JOIN temp.a ON 1 = 1 "
+                "WHERE main.a.x = main.a.x AND temp.a.x IS NOT NULL"
+            ),
+            # Malformed or unsupported derived-table column alias lists must fail closed.
+            "SELECT a.id FROM (SELECT 1) (c1) JOIN a ON 1 = 1 WHERE a.x = a.x AND a.x IS NOT NULL",
+            "SELECT a.id FROM (SELECT 1) AS d() JOIN a ON 1 = 1 WHERE a.x = a.x AND a.x IS NOT NULL",
+            "SELECT a.id FROM (SELECT 1) AS d(c1 INT) JOIN a ON 1 = 1 WHERE a.x = a.x AND a.x IS NOT NULL",
+            "SELECT a.id FROM (SELECT 1) AS d(c1, ) JOIN a ON 1 = 1 WHERE a.x = a.x AND a.x IS NOT NULL",
+            "SELECT a.id FROM (SELECT 1) AS d(1) JOIN a ON 1 = 1 WHERE a.x = a.x AND a.x IS NOT NULL",
+            # SQLite INDEXED BY and unsupported FROM syntax must fail closed.
+            "SELECT id FROM a INDEXED BY idx_a_x WHERE x = x AND x IS NOT NULL",
+            "SELECT t.id FROM a AS t INDEXED BY idx_a_x WHERE t.x = t.x AND t.x IS NOT NULL",
+            "SELECT t.id FROM a AS t TABLESAMPLE BERNOULLI (50) WHERE t.x = t.x AND t.x IS NOT NULL",
+            "SELECT id FROM a FOR SYSTEM_TIME AS OF '2026-01-01' WHERE x = x AND x IS NOT NULL",
+        ):
+            with self.subTest(blocked_query=query):
+                findings = scan_sql_text(conn, query, rules="rule10")
+                self.assertEqual(len(findings), 1)
+                self.assertFalse(findings[0].allowed)
+                self.assertEqual(findings[0].lean_theorem, "rule10_unsound_nullable")
+
+        # Valid single-source, derived-table-with-column-list, and multi-source cases remain allowed.
+        for query in (
+            "SELECT id FROM a WHERE x = x AND x IS NOT NULL",
+            "SELECT a.id FROM (SELECT 1) d(c1) JOIN a ON 1 = 1 WHERE a.x = a.x AND a.x IS NOT NULL",
+            'SELECT a.id FROM (SELECT 1, 2) AS d("c1", c2) JOIN a ON 1 = 1 WHERE a.x = a.x AND a.x IS NOT NULL',
+            "SELECT a.id FROM a JOIN b USING (id) WHERE a.x = a.x AND x IS NOT NULL",
+        ):
+            with self.subTest(allowed_query=query):
+                findings = scan_sql_text(conn, query, rules="rule10")
+                self.assertEqual(len(findings), 1)
+                self.assertTrue(findings[0].allowed)
+                self.assertEqual(findings[0].lean_theorem, "rule10_sound_not_null")

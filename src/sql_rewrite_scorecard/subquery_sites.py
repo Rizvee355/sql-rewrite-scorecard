@@ -95,31 +95,32 @@ def extract_lhs_column_ref(tokens: list[Token], not_pos: int) -> ColumnRef | Non
     return parse_bare_column_ref(tokens[start : end + 1])
 
 
-def not_null_filtered_refs(tokens: list[Token]) -> tuple[ColumnRef, ...]:
-    """Column refs that the query's top-level WHERE guarantees are not NULL.
-
-    Only `col IS NOT NULL` conjuncts count, alone or joined with AND at the top
-    level of WHERE. A top-level OR can let NULL rows through and gives no
-    guarantee. Subquery WHERE clauses are not read here.
-    """
-    refs: list[ColumnRef] = []
+def iter_where_not_null_operands(tokens: list[Token]) -> list[list[Token]]:
+    """Return operand token slices from top-level WHERE AND `... IS NOT NULL` conjuncts."""
+    operands: list[list[Token]] = []
     for where in extract_clause_slices(tokens, frozenset({"WHERE"})):
-        if len(split_top_level_bool(where, "OR")) > 1:
-            continue
-        for conjunct in split_top_level_bool(where, "AND"):
-            atom = unwrap_parens(conjunct)
-            if len(atom) < 4:
+        pending = [where]
+        while pending:
+            part = unwrap_parens(pending.pop())
+            if len(split_top_level_bool(part, "OR")) > 1:
                 continue
-            if not (
-                is_word(atom, len(atom) - 3, "IS")
-                and is_word(atom, len(atom) - 2, "NOT")
-                and is_word(atom, len(atom) - 1, "NULL")
+            and_parts = split_top_level_bool(part, "AND")
+            if len(and_parts) > 1:
+                pending.extend(reversed(and_parts))
+                continue
+            if (
+                len(part) >= 4
+                and is_word(part, len(part) - 3, "IS")
+                and is_word(part, len(part) - 2, "NOT")
+                and is_word(part, len(part) - 1, "NULL")
             ):
-                continue
-            ref = parse_bare_column_ref(atom[:-3])
-            if ref is not None:
-                refs.append(ref)
-    return tuple(refs)
+                operands.append(part[:-3])
+    return operands
+
+
+def not_null_filtered_refs(tokens: list[Token]) -> tuple[ColumnRef, ...]:
+    """Column refs guaranteed not NULL by top-level WHERE AND conjuncts (excluding OR)."""
+    return tuple(ref for operand in iter_where_not_null_operands(tokens) if (ref := parse_bare_column_ref(operand)))
 
 
 def is_ref_filtered_not_null(

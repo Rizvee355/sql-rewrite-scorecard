@@ -42,10 +42,10 @@ from sql_rewrite_scorecard.rewrite_rules import (
     rule01_theorem,
 )
 from sql_rewrite_scorecard.rule09_coalesce import check_rule09_coalesce_add
+from sql_rewrite_scorecard.rule10_where_filter import build_rule10_where_context
 from sql_rewrite_scorecard.rule13_min_limit import check_rule13_min_limit
 from sql_rewrite_scorecard.rule16_null_comparison import check_rule16_null_comparison
 from sql_rewrite_scorecard.rule_sum import check_rule14_sum_of_addition
-from sql_rewrite_scorecard.subquery_sites import not_null_filtered_refs
 from sql_rewrite_scorecard.tokens import (
     extract_case_when_predicates,
     extract_clause_slices,
@@ -145,11 +145,11 @@ def _scan_block_extra_rules(
             predicate_clauses = [*where_clauses, *non_where_clauses]
 
             if "rule10" in active_rules:
-                where_not_null_refs = not_null_filtered_refs(branch_unwrapped)
+                where_context = build_rule10_where_context(branch_unwrapped, scope, tables, columns)
                 for clause in where_clauses:
                     findings.extend(
                         check_rule10_self_equality(
-                            conn, clause, scope, tables, columns, where_not_null_refs=where_not_null_refs, **ctx
+                            conn, clause, scope, tables, columns, where_context=where_context, **ctx
                         )
                     )
                 for clause in non_where_clauses:

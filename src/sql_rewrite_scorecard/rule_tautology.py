@@ -7,7 +7,7 @@ from __future__ import annotations
 import sqlite3
 
 from sql_rewrite_scorecard.ast_visitors import parse_bare_column_ref
-from sql_rewrite_scorecard.models import ColumnNullability, ColumnRef, JoinNode, QueryFinding, Token
+from sql_rewrite_scorecard.models import ColumnNullability, JoinNode, QueryFinding, Token
 from sql_rewrite_scorecard.nullability import (
     classify_operand,
     column_collation,
@@ -16,7 +16,7 @@ from sql_rewrite_scorecard.nullability import (
     resolve_binding_scope,
 )
 from sql_rewrite_scorecard.rule04_between import check_rule04_between
-from sql_rewrite_scorecard.subquery_sites import is_ref_filtered_not_null
+from sql_rewrite_scorecard.rule10_where_filter import Rule10WhereContext, is_rule10_where_filtered
 from sql_rewrite_scorecard.tokens import (
     collect_atomic_predicates,
     format_tokens,
@@ -457,7 +457,7 @@ def check_rule10_self_equality(
     stmt_index: int,
     line: int,
     stmt_sql: str,
-    where_not_null_refs: tuple[ColumnRef, ...] = (),
+    where_context: Rule10WhereContext | None = None,
 ) -> list[QueryFinding]:
     """Check Rule 10: WHERE x = x self-equality tautology on nullable columns."""
     findings: list[QueryFinding] = []
@@ -483,9 +483,9 @@ def check_rule10_self_equality(
         if not same:
             continue
         filtered_not_null = (
-            lhs_info.error is None and key is not None
+            where_context is not None and lhs_info.error is None and key is not None
             and resolve_binding_scope(lhs_ref, node) is node and resolve_binding_scope(rhs_ref, node) is node
-            and is_ref_filtered_not_null(where_not_null_refs, key[1], key[0], key[2], len(node.sources))
+            and is_rule10_where_filtered(lhs, rhs, key, node, tables, columns, where_context)
         )
         label = lhs_info.label
         expr, truth = f"{label} {comp[1]} {label}", "FALSE" if comp[1] in ("!=", "<>") else "TRUE"
