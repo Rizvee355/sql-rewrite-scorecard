@@ -45,6 +45,7 @@ from sql_rewrite_scorecard.rule09_coalesce import check_rule09_coalesce_add
 from sql_rewrite_scorecard.rule13_min_limit import check_rule13_min_limit
 from sql_rewrite_scorecard.rule16_null_comparison import check_rule16_null_comparison
 from sql_rewrite_scorecard.rule_sum import check_rule14_sum_of_addition
+from sql_rewrite_scorecard.subquery_sites import not_null_filtered_refs
 from sql_rewrite_scorecard.tokens import (
     extract_case_when_predicates,
     extract_clause_slices,
@@ -138,24 +139,21 @@ def _scan_block_extra_rules(
         if "rule09" in active_rules:
             findings.extend(check_rule09_coalesce_add(conn, branch_unwrapped, scope, tables, columns, **ctx))
         if active_rules & frozenset({"rule10", "rule15", "rule16"}):
-            predicate_clauses = list(where_clauses)
-            predicate_clauses.extend(join_on_clauses)
-            predicate_clauses.extend(
-                extract_clause_slices(
-                    branch_unwrapped, frozenset({"HAVING"})
-                )
-            )
-            predicate_clauses.extend(
-                extract_case_when_predicates(branch_unwrapped)
-            )
+            non_where_clauses = list(join_on_clauses)
+            non_where_clauses.extend(extract_clause_slices(branch_unwrapped, frozenset({"HAVING"})))
+            non_where_clauses.extend(extract_case_when_predicates(branch_unwrapped))
+            predicate_clauses = [*where_clauses, *non_where_clauses]
 
             if "rule10" in active_rules:
-                for clause in predicate_clauses:
+                where_not_null_refs = not_null_filtered_refs(branch_unwrapped)
+                for clause in where_clauses:
                     findings.extend(
                         check_rule10_self_equality(
-                            conn, clause, scope, tables, columns, **ctx
+                            conn, clause, scope, tables, columns, where_not_null_refs=where_not_null_refs, **ctx
                         )
                     )
+                for clause in non_where_clauses:
+                    findings.extend(check_rule10_self_equality(conn, clause, scope, tables, columns, **ctx))
 
             if "rule15" in active_rules:
                 for clause in predicate_clauses:

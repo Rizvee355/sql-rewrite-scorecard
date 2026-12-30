@@ -7,14 +7,16 @@ from __future__ import annotations
 import sqlite3
 
 from sql_rewrite_scorecard.ast_visitors import parse_bare_column_ref
-from sql_rewrite_scorecard.models import ColumnNullability, JoinNode, QueryFinding, Token
+from sql_rewrite_scorecard.models import ColumnNullability, ColumnRef, JoinNode, QueryFinding, Token
 from sql_rewrite_scorecard.nullability import (
     classify_operand,
     column_collation,
     inspect_column_nullability,
     is_shadowed_bool_column,
+    resolve_binding_scope,
 )
 from sql_rewrite_scorecard.rule04_between import check_rule04_between
+from sql_rewrite_scorecard.subquery_sites import is_ref_filtered_not_null
 from sql_rewrite_scorecard.tokens import (
     collect_atomic_predicates,
     format_tokens,
@@ -455,6 +457,7 @@ def check_rule10_self_equality(
     stmt_index: int,
     line: int,
     stmt_sql: str,
+    where_not_null_refs: tuple[ColumnRef, ...] = (),
 ) -> list[QueryFinding]:
     """Check Rule 10: WHERE x = x self-equality tautology on nullable columns."""
     findings: list[QueryFinding] = []
@@ -469,52 +472,44 @@ def check_rule10_self_equality(
             continue
         lhs_info = inspect_column_nullability(conn, lhs_ref, node, tables, columns)
         rhs_info = inspect_column_nullability(conn, rhs_ref, node, tables, columns)
-        if lhs_info.resolved_key is not None and rhs_info.resolved_key is not None:
-            same = lhs_info.resolved_key == rhs_info.resolved_key
-        elif lhs_info.resolved_key is None and rhs_info.resolved_key is None:
-            lhs_raw = (lhs_ref[0].lower() if lhs_ref[0] is not None else None, lhs_ref[1].lower())
-            rhs_raw = (rhs_ref[0].lower() if rhs_ref[0] is not None else None, rhs_ref[1].lower())
-            same = lhs_raw == rhs_raw
+        key = lhs_info.resolved_key
+        if key is not None or rhs_info.resolved_key is not None:
+            same = key == rhs_info.resolved_key
         else:
-            same = False
+            same = (
+                (lhs_ref[0].lower() if lhs_ref[0] is not None else None, lhs_ref[1].lower())
+                == (rhs_ref[0].lower() if rhs_ref[0] is not None else None, rhs_ref[1].lower())
+            )
         if not same:
             continue
+        filtered_not_null = (
+            lhs_info.error is None and key is not None
+            and resolve_binding_scope(lhs_ref, node) is node and resolve_binding_scope(rhs_ref, node) is node
+            and is_ref_filtered_not_null(where_not_null_refs, key[1], key[0], key[2], len(node.sources))
+        )
+        label = lhs_info.label
+        expr, truth = f"{label} {comp[1]} {label}", "FALSE" if comp[1] in ("!=", "<>") else "TRUE"
         if lhs_info.error is not None:
             allowed, theorem, reason = False, "rule10_unsound_nullable", lhs_info.error
+        elif filtered_not_null:
+            allowed, theorem = True, "rule10_sound_not_null"
+            reason = f"Allowed: {label} is filtered by IS NOT NULL in the WHERE clause; {expr} is always {truth}."
         elif not lhs_info.is_not_null:
-            allowed = False
-            theorem = "rule10_unsound_nullable"
-            reason = (
-                f"Blocked: {lhs_info.label} is nullable; "
-                f"{lhs_info.label} {comp[1]} {lhs_info.label} evaluates to UNKNOWN on NULL instead of TRUE."
-            )
+            allowed, theorem = False, "rule10_unsound_nullable"
+            reason = f"Blocked: {label} is nullable; {expr} evaluates to UNKNOWN on NULL instead of {truth}."
         elif lhs_info.is_null_extended:
-            allowed = False
-            theorem = "rule10_unsound_nullable"
+            allowed, theorem = False, "rule10_unsound_nullable"
             reason = (
-                f"Blocked: {lhs_info.label} can be null-extended by an outer join; "
-                f"{lhs_info.label} {comp[1]} {lhs_info.label} evaluates to UNKNOWN on unmatched rows instead of TRUE."
+                f"Blocked: {label} can be null-extended by an outer join; "
+                f"{expr} evaluates to UNKNOWN on unmatched rows instead of {truth}."
             )
         else:
-            allowed = True
-            theorem = "rule10_sound_not_null"
-            reason = (
-                f"Allowed: {lhs_info.label} is NOT NULL and not null-extended by an outer join; "
-                f"{lhs_info.label} {comp[1]} {lhs_info.label} is always TRUE."
-            )
+            allowed, theorem = True, "rule10_sound_not_null"
+            reason = f"Allowed: {label} is NOT NULL and not null-extended by an outer join; {expr} is always {truth}."
         findings.append(
             QueryFinding(
-                source=source,
-                statement_index=stmt_index,
-                line=line,
-                outer_column=lhs_info.label,
-                inner_column=lhs_info.label,
-                allowed=allowed,
-                reason=reason,
-                query=stmt_sql,
-                rule="rule10",
-                lean_theorem=theorem if comp[1] == "=" else "",
-                display_operator=comp[1],
+                source, stmt_index, line, label, label, allowed, reason, stmt_sql,
+                rule="rule10", lean_theorem=theorem if comp[1] == "=" else "", display_operator=comp[1],
             )
         )
     return findings

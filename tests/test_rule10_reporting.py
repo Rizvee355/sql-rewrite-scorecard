@@ -13,7 +13,7 @@ from pathlib import Path
 from schema_gate import scan_sql_text
 
 from sql_rewrite_scorecard.models import QueryFinding
-from tests._helpers import multi_rule_schema_conn, run_cli
+from tests._helpers import fetch_rows, load_db, multi_rule_schema_conn, run_cli
 
 JSON_KEYS = {
     "rule", "lean_theorem", "source", "statement_index", "line",
@@ -114,3 +114,108 @@ class Rule10ReportingTests(unittest.TestCase):
                 self.assertEqual(findings[0].outer_column, label)
                 self.assertEqual(findings[0].allowed, allowed)
                 self.assertEqual(findings[0].rule, "rule10")
+
+    def test_where_is_not_null_allows_same_scope_nullable_and_outer_join(self) -> None:
+        conn = load_db(
+            [
+                "CREATE TABLE a (id INT NOT NULL, x INT, y INT NOT NULL);",
+                "CREATE TABLE b (id INT NOT NULL, x INT);",
+                "INSERT INTO a VALUES (1, 10, 1), (2, NULL, 2);",
+            ]
+        )
+        self.addCleanup(conn.close)
+
+        allowed_cases = (
+            ("SELECT id FROM a WHERE x = x AND x IS NOT NULL", "a.x", "rule10_sound_not_null", "TRUE"),
+            ("SELECT id FROM a WHERE x IS NOT NULL AND x = x", "a.x", "rule10_sound_not_null", "TRUE"),
+            ("SELECT id FROM a WHERE x = x AND (x IS NOT NULL)", "a.x", "rule10_sound_not_null", "TRUE"),
+            ("SELECT a.id FROM a WHERE a.x = a.x AND a.x IS NOT NULL", "a.x", "rule10_sound_not_null", "TRUE"),
+            ("SELECT t.id FROM a AS t WHERE t.x = t.x AND t.x IS NOT NULL", "t.x", "rule10_sound_not_null", "TRUE"),
+            ("SELECT id FROM a WHERE x >= x AND x IS NOT NULL", "a.x", "", "TRUE"),
+            ("SELECT id FROM a WHERE x <= x AND x IS NOT NULL", "a.x", "", "TRUE"),
+            ("SELECT id FROM a WHERE x <> x AND x IS NOT NULL", "a.x", "", "FALSE"),
+            ("SELECT id FROM a WHERE x != x AND x IS NOT NULL", "a.x", "", "FALSE"),
+            (
+                "SELECT a.id FROM a LEFT JOIN b ON a.id = b.id WHERE b.x = b.x AND b.x IS NOT NULL",
+                "b.x",
+                "rule10_sound_not_null",
+                "TRUE",
+            ),
+        )
+        for query, label, theorem, truth in allowed_cases:
+            with self.subTest(query=query):
+                findings = scan_sql_text(conn, query, rules="rule10")
+                self.assertEqual(len(findings), 1)
+                self.assertTrue(findings[0].allowed)
+                self.assertEqual(findings[0].outer_column, label)
+                self.assertEqual(findings[0].lean_theorem, theorem)
+                self.assertIn("IS NOT NULL", findings[0].reason)
+                self.assertIn(f"is always {truth}.", findings[0].reason)
+
+        # Verify SQLite semantics for equality (TRUE) and inequality (FALSE) under WHERE x IS NOT NULL.
+        self.assertEqual(
+            fetch_rows(conn, "SELECT id FROM a WHERE x = x AND x IS NOT NULL"),
+            fetch_rows(conn, "SELECT id FROM a WHERE x IS NOT NULL"),
+        )
+        self.assertEqual(
+            fetch_rows(conn, "SELECT id FROM a WHERE x <> x AND x IS NOT NULL"),
+            fetch_rows(conn, "SELECT id FROM a WHERE 0 AND x IS NOT NULL"),
+        )
+
+        # Also cover an outer-joined schema NOT NULL column filtered in WHERE.
+        multi = multi_rule_schema_conn()
+        self.addCleanup(multi.close)
+        outer_where = scan_sql_text(
+            multi,
+            "SELECT s.id FROM s LEFT JOIN m ON s.id = m.id WHERE m.x = m.x AND m.x IS NOT NULL",
+            rules="rule10",
+        )
+        self.assertEqual(len(outer_where), 1)
+        self.assertTrue(outer_where[0].allowed)
+        self.assertEqual(outer_where[0].lean_theorem, "rule10_sound_not_null")
+
+    def test_where_is_not_null_does_not_allow_or_non_where_or_wrong_scope(self) -> None:
+        conn = load_db(
+            [
+                "CREATE TABLE a (id INT NOT NULL, x INT, y INT NOT NULL);",
+                "CREATE TABLE b (id INT NOT NULL, x INT);",
+            ]
+        )
+        self.addCleanup(conn.close)
+
+        blocked_cases = (
+            # Unfiltered nullable column
+            "SELECT id FROM a WHERE x = x",
+            # OR branches
+            "SELECT id FROM a WHERE x = x OR x IS NOT NULL",
+            "SELECT id FROM a WHERE (x = x AND x IS NOT NULL) OR y = 1",
+            # Non-WHERE clauses: HAVING, JOIN ... ON, CASE WHEN
+            "SELECT x FROM a WHERE x IS NOT NULL GROUP BY x HAVING x = x",
+            "SELECT a.id FROM a JOIN b ON b.x = b.x AND b.x IS NOT NULL",
+            "SELECT a.id FROM a LEFT JOIN b ON a.id = b.id AND b.x = b.x AND b.x IS NOT NULL",
+            "SELECT a.id FROM a LEFT JOIN b ON b.x = b.x WHERE b.x IS NOT NULL",
+            "SELECT CASE WHEN x = x THEN 1 ELSE 0 END FROM a WHERE x IS NOT NULL",
+            # Correlated subqueries and unrelated scopes
+            "SELECT a.id FROM a WHERE a.x IS NOT NULL AND EXISTS (SELECT 1 FROM b WHERE a.x = a.x)",
+            "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.x = a.x AND x IS NOT NULL)",
+            "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.x = a.x AND a.x IS NOT NULL)",
+            # Self-join wrong alias and ambiguous unqualified filter in multi-table join
+            "SELECT a1.id FROM a AS a1 JOIN a AS a2 ON a1.id = a2.id WHERE a1.x = a1.x AND a2.x IS NOT NULL",
+            "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.x = a.x AND x IS NOT NULL",
+            # Unfiltered outer-join nullable column
+            "SELECT a.id FROM a LEFT JOIN b ON a.id = b.id WHERE b.x = b.x",
+        )
+        for query in blocked_cases:
+            with self.subTest(query=query):
+                findings = scan_sql_text(conn, query, rules="rule10")
+                self.assertEqual(len(findings), 1)
+                self.assertFalse(findings[0].allowed)
+                self.assertEqual(findings[0].rule, "rule10")
+                self.assertEqual(findings[0].lean_theorem, "rule10_unsound_nullable")
+
+        # Self-inequality on a nullable column reports UNKNOWN instead of FALSE, not TRUE.
+        neq_blocked = scan_sql_text(conn, "SELECT id FROM a WHERE x <> x", rules="rule10")
+        self.assertEqual(len(neq_blocked), 1)
+        self.assertFalse(neq_blocked[0].allowed)
+        self.assertEqual(neq_blocked[0].lean_theorem, "")
+        self.assertIn("instead of FALSE.", neq_blocked[0].reason)
