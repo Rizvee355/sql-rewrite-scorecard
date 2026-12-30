@@ -11,13 +11,15 @@ from dataclasses import dataclass
 from sql_rewrite_scorecard.ast_visitors import parse_join_op, parse_optional_alias, skip_join_condition
 from sql_rewrite_scorecard.models import JoinNode, Token
 from sql_rewrite_scorecard.nullability import is_shadowed_bool_column, unverified_projection
-from sql_rewrite_scorecard.subquery_sites import iter_where_not_null_operands, parse_bare_column_ref
+from sql_rewrite_scorecard.subquery_sites import parse_bare_column_ref
 from sql_rewrite_scorecard.tokens import (
     FROM_STOP_KEYWORDS,
+    extract_clause_slices,
     find_matching_paren,
     is_punct,
     is_subquery_tokens,
     is_word,
+    split_top_level_bool,
     unwrap_parens,
 )
 
@@ -151,6 +153,29 @@ def _extract_top_level_from_sources(
             sources, verified = _collect_from_sources(branch_tokens, idx + 1, len(branch_tokens))
             return tuple(sources), verified
     return (), False
+
+
+def iter_where_not_null_operands(tokens: list[Token]) -> list[list[Token]]:
+    """Return operand token slices from top-level WHERE AND `... IS NOT NULL` conjuncts."""
+    operands: list[list[Token]] = []
+    for where in extract_clause_slices(tokens, frozenset({"WHERE"})):
+        pending = [where]
+        while pending:
+            part = unwrap_parens(pending.pop())
+            if len(split_top_level_bool(part, "OR")) > 1:
+                continue
+            and_parts = split_top_level_bool(part, "AND")
+            if len(and_parts) > 1:
+                pending.extend(reversed(and_parts))
+                continue
+            if (
+                len(part) >= 4
+                and is_word(part, len(part) - 3, "IS")
+                and is_word(part, len(part) - 2, "NOT")
+                and is_word(part, len(part) - 1, "NULL")
+            ):
+                operands.append(part[:-3])
+    return operands
 
 
 def build_rule10_where_context(

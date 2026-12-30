@@ -227,8 +227,12 @@ class Rule10ReportingTests(unittest.TestCase):
         self.addCleanup(conn.close)
 
         self.assertEqual(
-            not_null_filtered_refs(tokenize_sql("SELECT id FROM a WHERE (x = x AND x IS NOT NULL)")),
+            not_null_filtered_refs(tokenize_sql("SELECT id FROM a WHERE x = x AND x IS NOT NULL")),
             ((None, "x"),),
+        )
+        self.assertEqual(
+            not_null_filtered_refs(tokenize_sql("SELECT id FROM a WHERE (x = x AND x IS NOT NULL)")),
+            (),
         )
         self.assertEqual(
             not_null_filtered_refs(tokenize_sql("SELECT id FROM a WHERE (x = x OR x IS NOT NULL)")),
@@ -309,6 +313,7 @@ class Rule10ReportingTests(unittest.TestCase):
 
         for query in (
             counterexample,
+            "SELECT main.a.x FROM main.a, temp.a WHERE (main.a.x = main.a.x AND temp.a.x IS NOT NULL)",
             "SELECT main.a.x FROM main.a, temp.a WHERE main.a.x = main.a.x AND a.x IS NOT NULL",
             "SELECT main.a.x FROM main.a, temp.a WHERE main.a.x = main.a.x AND x IS NOT NULL",
             "SELECT a.x FROM main.a, temp.a WHERE a.x = a.x AND temp.a.x IS NOT NULL",
@@ -319,6 +324,16 @@ class Rule10ReportingTests(unittest.TestCase):
                 self.assertEqual(len(findings), 1)
                 self.assertFalse(findings[0].allowed)
                 self.assertEqual(findings[0].lean_theorem, "rule10_unsound_nullable")
+
+        # Parenthesized cross-schema WHERE must stay blocked in Rules 1, 2, and 13 via not_null_filtered_refs.
+        paren_count = "SELECT COUNT(main.a.x) FROM main.a, temp.a WHERE (temp.a.x IS NOT NULL AND 1 = 1)"
+        paren_count_star = "SELECT COUNT(*) FROM main.a, temp.a WHERE (temp.a.x IS NOT NULL AND 1 = 1)"
+        self.assertEqual(fetch_rows(conn, paren_count), [(1,)])
+        self.assertEqual(fetch_rows(conn, paren_count_star), [(2,)])
+        r2_findings = scan_sql_text(conn, paren_count, rules="rule02")
+        self.assertEqual(len(r2_findings), 1)
+        self.assertFalse(r2_findings[0].allowed)
+        self.assertEqual(r2_findings[0].lean_theorem, "rule02_unsound_nullable")
 
         matching_schema = (
             "SELECT main.a.x FROM main.a, temp.a "
